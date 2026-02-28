@@ -83,9 +83,9 @@ func (g *CodeGen) buildImports(userImports []string, decls []Decl) []string {
 	}
 
 	if hasGeneFuncs {
-		add(`"github.com/DipsDev/gene/gene/view"`)
-		add(`"github.com/DipsDev/gene/gene/elements"`)
-		add(`"github.com/DipsDev/gene/gene/signal"`)
+		add(`__gene_view "github.com/DipsDev/gene/view"`)
+		add(`__gene_elements "github.com/DipsDev/gene/elements"`)
+		add(`__gene_signal "github.com/DipsDev/gene/signal"`)
 	}
 
 	return result
@@ -98,9 +98,9 @@ func (g *CodeGen) genGeneFunc(fn *GeneFunc) string {
 
 	params := fn.Params
 	if params == "" {
-		params = "renderer *view.Renderer"
+		params = "renderer *__gene_view.Renderer"
 	} else {
-		params = "renderer *view.Renderer, " + params
+		params = "renderer *__gene_view.Renderer, " + params
 	}
 
 	sb.WriteString(fmt.Sprintf("func %s(%s) elements.Element {\n", fn.Name, params))
@@ -144,9 +144,9 @@ type preambleRule struct {
 
 var preambleRules = []preambleRule{
 	// gene.Value(x)   →  signal.Value(x, renderer.Update)
-	{from: "gene.Value(", to: "signal.Value(", extra: ", renderer.Update", kind: rewriteInjectArg},
+	{from: "gene.Value(", to: "__gene_signal.Value(", extra: ", renderer.Update", kind: rewriteInjectArg},
 	// gene.Effect(fn) →  gene.UseEffect(fn)
-	{from: "gene.Effect(", to: "signal.UseEffect(", kind: rewriteRenameOnly},
+	{from: "gene.Effect(", to: "__gene_signal.UseEffect(", kind: rewriteRenameOnly},
 }
 
 func (g *CodeGen) transformPreamble(code string) string {
@@ -235,7 +235,7 @@ func (g *CodeGen) genElementAsExpr(el *JSXElement, indent string) (setup string,
 	varName := g.nextVar("el")
 	ctor := tagConstructors[el.Tag]
 	if ctor == "" {
-		ctor = "elements.New" + el.Tag
+		ctor = "__gene_elements.New" + el.Tag
 	}
 
 	var sb strings.Builder
@@ -251,7 +251,7 @@ func (g *CodeGen) genContainerElement(el *JSXElement, indent string) string {
 	varName := g.nextVar("el")
 	ctor := tagConstructors[el.Tag]
 	if ctor == "" {
-		ctor = "elements.New" + el.Tag
+		ctor = "__gene_elements.New" + el.Tag
 	}
 
 	var sb strings.Builder
@@ -269,7 +269,7 @@ func (g *CodeGen) genTextElement(el *JSXElement, indent string) string {
 
 func (g *CodeGen) textElementExpr(el *JSXElement) string {
 	if len(el.Children) == 0 {
-		return `elements.NewText("")`
+		return `__gene_elements.NewText("")`
 	}
 	var fmtParts []string
 	var args []string
@@ -283,9 +283,9 @@ func (g *CodeGen) textElementExpr(el *JSXElement) string {
 		}
 	}
 	if len(args) == 0 {
-		return fmt.Sprintf("elements.NewText(%q)", strings.Join(fmtParts, ""))
+		return fmt.Sprintf("__gene_elements.NewText(%q)", strings.Join(fmtParts, ""))
 	}
-	return fmt.Sprintf("elements.NewText(fmt.Sprintf(%q, %s))",
+	return fmt.Sprintf("__gene_elements.NewText(fmt.Sprintf(%q, %s))",
 		strings.Join(fmtParts, ""), strings.Join(args, ", "))
 }
 
@@ -295,14 +295,14 @@ func (g *CodeGen) genChildAppend(child JSXNode, parentVar, indent string) string
 		setup, expr := g.genElementAsExpr(c, indent)
 		return setup + fmt.Sprintf("%s%s.AppendChild(%s)\n", indent, parentVar, expr)
 	case *JSXInterp:
-		return fmt.Sprintf("%s%s.AppendChild(elements.NewText(fmt.Sprintf(\"%%v\", %s)))\n",
+		return fmt.Sprintf("%s%s.AppendChild(__gene_elements.NewText(fmt.Sprintf(\"%%v\", %s)))\n",
 			indent, parentVar, c.Expr)
 	case *JSXText:
 		text := strings.TrimSpace(c.Content)
 		if text == "" {
 			return ""
 		}
-		return fmt.Sprintf("%s%s.AppendChild(elements.NewText(%q))\n", indent, parentVar, text)
+		return fmt.Sprintf("%s%s.AppendChild(__gene_elements.NewText(%q))\n", indent, parentVar, text)
 	case *JSXFor:
 		return g.genJSXFor(c, parentVar, indent)
 	default:
