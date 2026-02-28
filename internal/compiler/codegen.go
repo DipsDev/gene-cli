@@ -7,9 +7,9 @@ import (
 
 // tagConstructors maps JSX tag names to their elements.New* constructors.
 var tagConstructors = map[string]string{
-	"Div":  "elements.NewDiv",
-	"Text": "elements.NewText",
-	"Span": "elements.NewSpan",
+	"Div":  "__gene_elements.NewDiv",
+	"Text": "__gene_elements.NewText",
+	"Span": "__gene_elements.NewSpan",
 }
 
 // CodeGen generates Go source from a *File AST.
@@ -103,13 +103,13 @@ func (g *CodeGen) genGeneFunc(fn *GeneFunc) string {
 		params = "renderer *__gene_view.Renderer, " + params
 	}
 
-	sb.WriteString(fmt.Sprintf("func %s(%s) elements.Element {\n", fn.Name, params))
+	sb.WriteString(fmt.Sprintf("func %s(%s) __gene_elements.Element {\n", fn.Name, params))
 
 	if strings.TrimSpace(fn.Preamble) != "" {
 		sb.WriteString(g.transformPreamble(fn.Preamble))
 	}
 
-	sb.WriteString("\n\treturn elements.NewComponent(func() elements.Element {\n")
+	sb.WriteString("\n\treturn __gene_elements.NewComponent(func() __gene_elements.Element {\n")
 	sb.WriteString(g.genElement(fn.Root, "\t\t"))
 	sb.WriteString("\t})\n}\n")
 
