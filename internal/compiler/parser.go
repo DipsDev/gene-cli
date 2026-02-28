@@ -400,7 +400,7 @@ func (p *Parser) parseJSXChildren(parentTag string) ([]JSXNode, error) {
 
 		// text node
 		text := p.readJSXText()
-		if strings.TrimSpace(text) != "" {
+		if strings.Trim(text, "\n\r\t") != "" {
 			children = append(children, &JSXText{Content: strings.TrimSpace(text)})
 		} else if !p.atEnd() {
 			// readJSXText returned empty because it immediately hit a '<', '{', or

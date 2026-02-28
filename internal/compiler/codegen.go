@@ -146,7 +146,9 @@ var preambleRules = []preambleRule{
 	// gene.Value(x)   →  signal.Value(x, renderer.Update)
 	{from: "gene.Value(", to: "__gene_signal.Value(", extra: ", renderer.Update", kind: rewriteInjectArg},
 	// gene.Effect(fn) →  gene.UseEffect(fn)
-	{from: "gene.Effect(", to: "__gene_signal.UseEffect(", kind: rewriteRenameOnly},
+	{from: "gene.Use(", to: "__gene_signal.Use(", kind: rewriteRenameOnly},
+	{from: "gene.Interval(", to: "__gene_signal.UseInterval(", kind: rewriteRenameOnly},
+	{from: "gene.Timeout(", to: "__gene_signal.Timeout(", kind: rewriteRenameOnly},
 }
 
 func (g *CodeGen) transformPreamble(code string) string {
