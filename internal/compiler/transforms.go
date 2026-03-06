@@ -13,16 +13,15 @@ var defaultTransforms = []PreambleTransform{
 		Apply: injectRendererUpdate,
 	},
 	{
-		// signal.Value(x) → signal.Value(x, renderer.Update)
-		Name:  "signal.Value",
-		Match: matchPkg("signal", "Value"),
-		Apply: injectRendererUpdate,
-	},
-	{
 		// gene.Effect(fn) → gene.UseEffect(fn)
 		Name:  "gene.Effect",
 		Match: matchPkg("gene", "Effect"),
 		Apply: renameMethod("gene", "UseEffect"),
+	},
+	{
+		Name:  "gene.Interval",
+		Match: matchPkg("gene", "Interval"),
+		Apply: renameMethod("gene", "UseInterval"),
 	},
 }
 

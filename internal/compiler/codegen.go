@@ -102,9 +102,7 @@ func (g *CodeGen) buildImports(file *File) []string {
 		add(`"fmt"`)
 	}
 	if hasGeneFuncs {
-		add(`"github.com/yourname/gene"`)
-		add(`"github.com/yourname/gene/elements"`)
-		add(`"github.com/yourname/gene/signal"`)
+		add(`gene "github.com/DipsDev/gene"`)
 	}
 
 	return result
