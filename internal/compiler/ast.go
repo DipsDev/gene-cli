@@ -1,71 +1,71 @@
 package compiler
 
+import "go/ast"
+
 // File is the root of a parsed .gene source file.
 type File struct {
-	Package string   // e.g. "main"
-	Imports []string // raw import paths, e.g. `"fmt"`
+	Package string
+	Imports []string // import path values, e.g. `"fmt"`
 	Decls   []Decl
 }
 
 // Decl is a top-level declaration.
 type Decl interface{ declNode() }
 
-// GoDecl is any top-level Go declaration passed through unchanged
-// (type, const, var, non-gene func, etc.).
+// GoDecl is any top-level Go declaration passed through unchanged.
 type GoDecl struct {
-	Code string
+	Src string // original source slice
 }
 
 func (g *GoDecl) declNode() {}
 
-// GeneFunc is a function whose body contains a top-level JSX element.
-// It will be transformed into a proper Go function returning elements.Element.
+// GeneFunc is a function whose body contains a Gene root element.
 type GeneFunc struct {
-	Name     string // function name
-	Params   string // raw params string (without the outer parens)
-	Preamble string // raw Go statements before the JSX root
-	Root     *JSXElement
+	Name     string
+	Params   *ast.FieldList // parsed by go/parser — no manual scanning
+	Preamble []ast.Stmt     // parsed Go statements before the Gene root
+	Root     *GeneElement
 }
 
 func (g *GeneFunc) declNode() {}
 
-// ---------- JSX nodes ----------
+// ── Gene nodes ─────────────────────────────────────────────────────────────
 
-// JSXNode is implemented by all nodes that can appear in a JSX tree.
-type JSXNode interface{ jsxNode() }
+type GeneNode interface{ geneNode() }
 
-// JSXElement is <Tag>children</Tag> or <Tag/>.
-type JSXElement struct {
+// GeneElement is <Tag>children</Tag> or <Tag/>.
+// Tag == "" is a transparent fragment (inlines its children).
+type GeneElement struct {
 	Tag      string
-	Children []JSXNode
+	Children []GeneNode
 }
 
-func (j *JSXElement) jsxNode() {}
+func (j *GeneElement) geneNode() {}
 
-// JSXText is a literal text node between tags.
-type JSXText struct {
+// GeneText is a literal text node.
+type GeneText struct {
 	Content string
 }
 
-func (j *JSXText) jsxNode() {}
+func (j *GeneText) geneNode() {}
 
-// JSXInterp is a Go expression interpolated into JSX: {expr}.
-type JSXInterp struct {
-	Expr string
+// GeneInterp is {expr} — the expression is fully parsed by go/parser,
+// not stored as a raw string.
+type GeneInterp struct {
+	Expr ast.Expr
 }
 
-func (j *JSXInterp) jsxNode() {}
+func (j *GeneInterp) geneNode() {}
 
-// JSXFor is a reactive for-loop inside JSX:
+// GeneFor is [for clause { stmts; return <El/> }].
 //
-//	[for clause {
-//	    ...stmts...
-//	    return <Element/>
-//	}]
-type JSXFor struct {
-	Clause string   // e.g. "index, option := range options"
-	Stmts  []string // body statements before the return
-	Return *JSXElement
+// Range holds the parsed for/range clause — Key, Value, Tok, and X are set
+// but Body is nil (we replace it during codegen).
+// Stmts are the parsed loop body statements before the return.
+type GeneFor struct {
+	Range  *ast.RangeStmt // parsed range clause; Body is always nil here
+	Stmts  []ast.Stmt     // parsed pre-return statements
+	Return *GeneElement
 }
 
-func (j *JSXFor) jsxNode() {}
+func (j *GeneFor) geneNode() {}

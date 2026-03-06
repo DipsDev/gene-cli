@@ -1,332 +1,448 @@
 package compiler
 
 import (
+	"bytes"
 	"fmt"
+	"go/ast"
+	"go/printer"
+	"go/token"
 	"strings"
 )
 
-// tagConstructors maps JSX tag names to their elements.New* constructors.
-var tagConstructors = map[string]string{
-	"Div":  "__gene_elements.NewDiv",
-	"Text": "__gene_elements.NewText",
-	"Span": "__gene_elements.NewSpan",
-}
-
 // CodeGen generates Go source from a *File AST.
+// It builds go/ast nodes directly and prints them with go/printer.
+// No fmt.Sprintf template strings are used for emitting code.
 type CodeGen struct {
-	varCounter int
+	reg     *Registry
+	counter int
+	fset    *token.FileSet
 }
 
-func NewCodeGen() *CodeGen { return &CodeGen{} }
+func NewCodeGen(reg *Registry) *CodeGen {
+	return &CodeGen{
+		reg:  reg,
+		fset: token.NewFileSet(),
+	}
+}
 
 func (g *CodeGen) nextVar(prefix string) string {
-	g.varCounter++
-	return fmt.Sprintf("_%s%d", prefix, g.varCounter)
+	g.counter++
+	return fmt.Sprintf("_%s%d", prefix, g.counter)
 }
 
-// ── top-level ──────────────────────────────────────────────────────────────
+// ── top level ─────────────────────────────────────────────────────────────
 
-func (g *CodeGen) Generate(file *File) string {
+func (g *CodeGen) Generate(file *File) (string, error) {
 	var sb strings.Builder
 
-	if file.Package != "" {
-		sb.WriteString(fmt.Sprintf("package %s\n\n", file.Package))
-	}
+	sb.WriteString(fmt.Sprintf("package %s\n\n", file.Package))
 
-	imports := g.buildImports(file.Imports, file.Decls)
+	imports := g.buildImports(file)
 	if len(imports) > 0 {
-		sb.WriteString("import (\n")
-		for _, imp := range imports {
-			sb.WriteString(fmt.Sprintf("\t%s\n", imp))
+		impDecl := &ast.GenDecl{
+			Tok: token.IMPORT,
 		}
-		sb.WriteString(")\n\n")
+		for _, path := range imports {
+			impDecl.Specs = append(impDecl.Specs, &ast.ImportSpec{
+				Path: &ast.BasicLit{Kind: token.STRING, Value: path},
+			})
+		}
+		sb.WriteString(g.printNode(impDecl))
+		sb.WriteString("\n\n")
 	}
 
 	for _, decl := range file.Decls {
 		switch d := decl.(type) {
 		case *GoDecl:
-			sb.WriteString(d.Code)
-			if !strings.HasSuffix(strings.TrimSpace(d.Code), "\n") {
-				sb.WriteString("\n")
-			}
-			sb.WriteString("\n")
+			sb.WriteString(d.Src)
+			sb.WriteString("\n\n")
 		case *GeneFunc:
-			sb.WriteString(g.genGeneFunc(d))
-			sb.WriteString("\n")
+			fn, err := g.buildFuncDecl(d)
+			if err != nil {
+				return "", fmt.Errorf("generating %s: %w", d.Name, err)
+			}
+			sb.WriteString(g.printNode(fn))
+			sb.WriteString("\n\n")
 		}
 	}
 
-	return sb.String()
+	return sb.String(), nil
 }
 
-func (g *CodeGen) buildImports(userImports []string, decls []Decl) []string {
+func (g *CodeGen) buildImports(file *File) []string {
 	seen := map[string]bool{}
 	var result []string
 
-	add := func(imp string) {
-		if !seen[imp] {
-			seen[imp] = true
-			result = append(result, imp)
+	add := func(path string) {
+		if !seen[path] {
+			seen[path] = true
+			result = append(result, path)
 		}
 	}
 
-	for _, imp := range userImports {
+	// Always preserve user imports first.
+	for _, imp := range file.Imports {
 		add(imp)
 	}
 
 	hasGeneFuncs := false
-	for _, d := range decls {
-		if _, ok := d.(*GeneFunc); ok {
-			hasGeneFuncs = true
-			break
+	needsFmt := false
+	for _, d := range file.Decls {
+		fn, ok := d.(*GeneFunc)
+		if !ok {
+			continue
+		}
+		hasGeneFuncs = true
+		if elementTreeNeedsFmt(fn.Root) {
+			needsFmt = true
 		}
 	}
 
+	if needsFmt {
+		add(`"fmt"`)
+	}
 	if hasGeneFuncs {
-		add(`__gene_view "github.com/DipsDev/gene/view"`)
-		add(`__gene_elements "github.com/DipsDev/gene/elements"`)
-		add(`__gene_signal "github.com/DipsDev/gene/signal"`)
+		add(`"github.com/yourname/gene"`)
+		add(`"github.com/yourname/gene/elements"`)
+		add(`"github.com/yourname/gene/signal"`)
 	}
 
 	return result
 }
 
-// ── function generation ────────────────────────────────────────────────────
-
-func (g *CodeGen) genGeneFunc(fn *GeneFunc) string {
-	var sb strings.Builder
-
-	params := fn.Params
-	if params == "" {
-		params = "renderer *__gene_view.Renderer"
-	} else {
-		params = "renderer *__gene_view.Renderer, " + params
-	}
-
-	sb.WriteString(fmt.Sprintf("func %s(%s) __gene_elements.Element {\n", fn.Name, params))
-
-	if strings.TrimSpace(fn.Preamble) != "" {
-		sb.WriteString(g.transformPreamble(fn.Preamble))
-	}
-
-	sb.WriteString("\n\treturn __gene_elements.NewComponent(func() __gene_elements.Element {\n")
-	sb.WriteString(g.genElement(fn.Root, "\t\t"))
-	sb.WriteString("\t})\n}\n")
-
-	return sb.String()
-}
-
-// ── preamble transform table ───────────────────────────────────────────────
-//
-// Two rewrite kinds:
-//
-//   rewriteInjectArg  – rename the call and append extra args to the arg list.
-//                       e.g. gene.Value(x)  →  signal.Value(x, renderer.Update)
-//
-//   rewriteRenameOnly – rename the call only, leave arguments untouched.
-//                       e.g. gene.Effect(fn)  →  gene.UseEffect(fn)
-//
-// To add a new rewrite just append a row to preambleRules — nothing else changes.
-
-type rewriteKind int
-
-const (
-	rewriteInjectArg rewriteKind = iota
-	rewriteRenameOnly
-)
-
-type preambleRule struct {
-	from  string // source pattern including opening '('
-	to    string // replacement including opening '('
-	extra string // extra args to append (rewriteInjectArg only)
-	kind  rewriteKind
-}
-
-var preambleRules = []preambleRule{
-	// gene.Value(x)   →  signal.Value(x, renderer.Update)
-	{from: "gene.Value(", to: "__gene_signal.Value(", extra: ", renderer.Update", kind: rewriteInjectArg},
-	// gene.Effect(fn) →  gene.UseEffect(fn)
-	{from: "gene.Use(", to: "__gene_signal.Use(", kind: rewriteRenameOnly},
-	{from: "gene.Interval(", to: "__gene_signal.UseInterval(", kind: rewriteRenameOnly},
-	{from: "gene.Timeout(", to: "__gene_signal.Timeout(", kind: rewriteRenameOnly},
-}
-
-func (g *CodeGen) transformPreamble(code string) string {
-	return applyPreambleRules(code, preambleRules)
-}
-
-// applyPreambleRules scans src left-to-right; first matching rule at each
-// position wins.
-func applyPreambleRules(src string, rules []preambleRule) string {
-	var sb strings.Builder
-	runes := []rune(src)
-	i := 0
-
-	for i < len(runes) {
-		matched := false
-		for _, rule := range rules {
-			needle := []rune(rule.from)
-			if !matchRuneSlice(runes, i, needle) {
-				continue
-			}
-			matched = true
-			i += len(needle)
-
-			// Collect balanced argument list.
-			depth := 1
-			argStart := i
-			for i < len(runes) && depth > 0 {
-				ch := runes[i]
-				if ch == '(' {
-					depth++
-				} else if ch == ')' {
-					depth--
-					if depth == 0 {
-						break
-					}
-				}
-				i++
-			}
-			args := string(runes[argStart:i])
-			i++ // consume closing ')'
-
-			sb.WriteString(rule.to)
-			sb.WriteString(args)
-			if rule.kind == rewriteInjectArg {
-				sb.WriteString(rule.extra)
-			}
-			sb.WriteRune(')')
-			break
-		}
-
-		if !matched {
-			sb.WriteRune(runes[i])
-			i++
-		}
-	}
-
-	return sb.String()
-}
-
-func matchRuneSlice(src []rune, pos int, needle []rune) bool {
-	if pos+len(needle) > len(src) {
+// elementTreeNeedsFmt reports whether any Text element in the tree has
+// an interpolation — those generate fmt.Sprintf calls.
+func elementTreeNeedsFmt(el *GeneElement) bool {
+	if el == nil {
 		return false
 	}
-	for i, r := range needle {
-		if src[pos+i] != r {
-			return false
+	if el.Tag == "Text" {
+		for _, c := range el.Children {
+			if _, ok := c.(*GeneInterp); ok {
+				return true
+			}
 		}
 	}
-	return true
+	for _, c := range el.Children {
+		switch ch := c.(type) {
+		case *GeneElement:
+			if elementTreeNeedsFmt(ch) {
+				return true
+			}
+		case *GeneFor:
+			if elementTreeNeedsFmt(ch.Return) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
-// ── JSX element generation ─────────────────────────────────────────────────
+// ── function declaration ──────────────────────────────────────────────────
 
-func (g *CodeGen) genElement(el *JSXElement, indent string) string {
+func (g *CodeGen) buildFuncDecl(fn *GeneFunc) (*ast.FuncDecl, error) {
+	// Prepend 'renderer *gene.Renderer' to the parameter list.
+	rendererField := &ast.Field{
+		Names: []*ast.Ident{ast.NewIdent("renderer")},
+		Type:  starExpr(sel("gene", "Renderer")),
+	}
+	var paramFields []*ast.Field
+	paramFields = append(paramFields, rendererField)
+	if fn.Params != nil {
+		paramFields = append(paramFields, fn.Params.List...)
+	}
+
+	// Apply preamble transforms — operates on go/ast nodes, no string scanning.
+	renderer := ast.NewIdent("renderer")
+	preamble := g.reg.ApplyToStmts(fn.Preamble, renderer)
+
+	// Build the closure body: element setup stmts + return.
+	closureStmts, err := g.genElement(fn.Root)
+	if err != nil {
+		return nil, err
+	}
+
+	// func() elements.Element { <closureStmts> }
+	closure := &ast.FuncLit{
+		Type: &ast.FuncType{
+			Results: &ast.FieldList{
+				List: []*ast.Field{{Type: sel("elements", "Element")}},
+			},
+		},
+		Body: &ast.BlockStmt{List: closureStmts},
+	}
+
+	// return elements.NewComponent(closure)
+	returnStmt := &ast.ReturnStmt{
+		Results: []ast.Expr{
+			call(sel("elements", "NewComponent"), closure),
+		},
+	}
+
+	var bodyStmts []ast.Stmt
+	bodyStmts = append(bodyStmts, preamble...)
+	bodyStmts = append(bodyStmts, returnStmt)
+
+	return &ast.FuncDecl{
+		Name: ast.NewIdent(fn.Name),
+		Type: &ast.FuncType{
+			Params: &ast.FieldList{List: paramFields},
+			Results: &ast.FieldList{
+				List: []*ast.Field{{Type: sel("elements", "Element")}},
+			},
+		},
+		Body: &ast.BlockStmt{List: bodyStmts},
+	}, nil
+}
+
+// ── element generation ────────────────────────────────────────────────────
+//
+// Each genX function returns []ast.Stmt to be inserted into the enclosing
+// block, plus an ast.Expr that refers to the constructed element.
+// No string interpolation — every node is a proper go/ast construct.
+
+// genElement dispatches to the right generator based on tag.
+// Returns the statements that set up the element and an expr for it.
+func (g *CodeGen) genElement(el *GeneElement) ([]ast.Stmt, error) {
 	if el.Tag == "Text" {
-		return g.genTextElement(el, indent)
+		expr, err := g.textExpr(el)
+		if err != nil {
+			return nil, err
+		}
+		return []ast.Stmt{&ast.ReturnStmt{Results: []ast.Expr{expr}}}, nil
 	}
-	return g.genContainerElement(el, indent)
+	return g.containerStmts(el)
 }
 
-func (g *CodeGen) genElementAsExpr(el *JSXElement, indent string) (setup string, expr string) {
-	if el.Tag == "Text" {
-		return "", g.textElementExpr(el)
-	}
-
+// containerStmts generates the setup + AppendChild calls for a container
+// element and ends with return <varName>.
+func (g *CodeGen) containerStmts(el *GeneElement) ([]ast.Stmt, error) {
 	varName := g.nextVar("el")
-	ctor := tagConstructors[el.Tag]
-	if ctor == "" {
-		ctor = "__gene_elements.New" + el.Tag
+	varIdent := ast.NewIdent(varName)
+
+	// <varName> := <constructor>()
+	ctor := g.constructorFor(el.Tag)
+	stmts := []ast.Stmt{
+		define(varName, call(ctor)),
 	}
 
-	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("%s%s := %s()\n", indent, varName, ctor))
+	// AppendChild for each child
 	for _, child := range el.Children {
-		sb.WriteString(g.genChildAppend(child, varName, indent))
+		childStmts, err := g.genChildAppend(child, varIdent)
+		if err != nil {
+			return nil, err
+		}
+		stmts = append(stmts, childStmts...)
 	}
 
-	return sb.String(), varName
+	// return <varName>
+	stmts = append(stmts, &ast.ReturnStmt{Results: []ast.Expr{varIdent}})
+	return stmts, nil
 }
 
-func (g *CodeGen) genContainerElement(el *JSXElement, indent string) string {
-	varName := g.nextVar("el")
-	ctor := tagConstructors[el.Tag]
-	if ctor == "" {
-		ctor = "__gene_elements.New" + el.Tag
+// genChildAppend produces the statements needed to append one child to parent.
+func (g *CodeGen) genChildAppend(child GeneNode, parent ast.Expr) ([]ast.Stmt, error) {
+	switch c := child.(type) {
+
+	case *GeneElement:
+		if c.Tag == "" {
+			// Transparent fragment — inline its children directly.
+			var all []ast.Stmt
+			for _, fc := range c.Children {
+				stmts, err := g.genChildAppend(fc, parent)
+				if err != nil {
+					return nil, err
+				}
+				all = append(all, stmts...)
+			}
+			return all, nil
+		}
+		if c.Tag == "Text" {
+			expr, err := g.textExpr(c)
+			if err != nil {
+				return nil, err
+			}
+			return []ast.Stmt{appendChildStmt(parent, expr)}, nil
+		}
+		// Container child — generate its stmts, capture the last return expr.
+		childVar := g.nextVar("el")
+		childIdent := ast.NewIdent(childVar)
+		ctor := g.constructorFor(c.Tag)
+		stmts := []ast.Stmt{define(childVar, call(ctor))}
+		for _, grandchild := range c.Children {
+			cs, err := g.genChildAppend(grandchild, childIdent)
+			if err != nil {
+				return nil, err
+			}
+			stmts = append(stmts, cs...)
+		}
+		stmts = append(stmts, appendChildStmt(parent, childIdent))
+		return stmts, nil
+
+	case *GeneText:
+		expr := call(sel("elements", "NewText"), strLit(c.Content))
+		return []ast.Stmt{appendChildStmt(parent, expr)}, nil
+
+	case *GeneInterp:
+		// AppendChild(elements.NewText(fmt.Sprintf("%v", expr)))
+		textExpr := call(
+			sel("elements", "NewText"),
+			call(sel("fmt", "Sprintf"), strLit("%v"), c.Expr),
+		)
+		return []ast.Stmt{appendChildStmt(parent, textExpr)}, nil
+
+	case *GeneFor:
+		forStmt, err := g.genForNode(c, parent)
+		if err != nil {
+			return nil, err
+		}
+		return []ast.Stmt{forStmt}, nil
+
+	default:
+		return nil, fmt.Errorf("unknown GeneNode type %T", child)
+	}
+}
+
+// genForNode builds a for/range statement from a *GeneFor node.
+func (g *CodeGen) genForNode(f *GeneFor, parent ast.Expr) (*ast.RangeStmt, error) {
+	// Body = pre-return stmts + AppendChild(returnElement)
+	var bodyStmts []ast.Stmt
+	bodyStmts = append(bodyStmts, f.Stmts...)
+
+	if f.Return != nil {
+		appendStmts, err := g.genChildAppend(f.Return, parent)
+		if err != nil {
+			return nil, err
+		}
+		bodyStmts = append(bodyStmts, appendStmts...)
 	}
 
-	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("%s%s := %s()\n", indent, varName, ctor))
-	for _, child := range el.Children {
-		sb.WriteString(g.genChildAppend(child, varName, indent))
-	}
-	sb.WriteString(fmt.Sprintf("%sreturn %s\n", indent, varName))
-	return sb.String()
+	return &ast.RangeStmt{
+		Key:   f.Range.Key,
+		Value: f.Range.Value,
+		Tok:   f.Range.Tok,
+		X:     f.Range.X,
+		Body:  &ast.BlockStmt{List: bodyStmts},
+	}, nil
 }
 
-func (g *CodeGen) genTextElement(el *JSXElement, indent string) string {
-	return fmt.Sprintf("%sreturn %s\n", indent, g.textElementExpr(el))
-}
-
-func (g *CodeGen) textElementExpr(el *JSXElement) string {
+// textExpr builds elements.NewText(...) or elements.NewText(fmt.Sprintf(...))
+// depending on whether the <Text> has interpolations.
+func (g *CodeGen) textExpr(el *GeneElement) (ast.Expr, error) {
 	if len(el.Children) == 0 {
-		return `__gene_elements.NewText("")`
+		return call(sel("elements", "NewText"), strLit("")), nil
 	}
+
+	// Flatten first: a GeneElement{Tag:""} fragment wraps mixed-content
+	// text nodes produced by splitTextNode (e.g. "value: " + {expr}).
+	// Unwrap all fragments recursively so we only see GeneText/GeneInterp.
+	leaves, err := flattenTextChildren(el.Children)
+	if err != nil {
+		return nil, err
+	}
+
+	// Separate the flat children into format-string parts and Go arg expressions.
 	var fmtParts []string
-	var args []string
-	for _, child := range el.Children {
+	var args []ast.Expr
+	for _, child := range leaves {
 		switch c := child.(type) {
-		case *JSXText:
+		case *GeneText:
 			fmtParts = append(fmtParts, c.Content)
-		case *JSXInterp:
+		case *GeneInterp:
 			fmtParts = append(fmtParts, "%v")
 			args = append(args, c.Expr)
+		default:
+			return nil, fmt.Errorf("unexpected node %T inside <Text>", child)
 		}
 	}
+
+	format := strings.Join(fmtParts, "")
+	newText := sel("elements", "NewText")
+
 	if len(args) == 0 {
-		return fmt.Sprintf("__gene_elements.NewText(%q)", strings.Join(fmtParts, ""))
+		return call(newText, strLit(format)), nil
 	}
-	return fmt.Sprintf("__gene_elements.NewText(fmt.Sprintf(%q, %s))",
-		strings.Join(fmtParts, ""), strings.Join(args, ", "))
+
+	sprintfArgs := append([]ast.Expr{strLit(format)}, args...)
+	return call(newText, call(sel("fmt", "Sprintf"), sprintfArgs...)), nil
 }
 
-func (g *CodeGen) genChildAppend(child JSXNode, parentVar, indent string) string {
-	switch c := child.(type) {
-	case *JSXElement:
-		setup, expr := g.genElementAsExpr(c, indent)
-		return setup + fmt.Sprintf("%s%s.AppendChild(%s)\n", indent, parentVar, expr)
-	case *JSXInterp:
-		return fmt.Sprintf("%s%s.AppendChild(__gene_elements.NewText(fmt.Sprintf(\"%%v\", %s)))\n",
-			indent, parentVar, c.Expr)
-	case *JSXText:
-		text := strings.TrimSpace(c.Content)
-		if text == "" {
-			return ""
+// flattenTextChildren recursively unwraps GeneElement fragments (Tag == "")
+// into their leaf GeneText / GeneInterp nodes.
+// A fragment is only ever produced for mixed-content text nodes, so its
+// children are guaranteed to be leaves — we still recurse for safety.
+func flattenTextChildren(nodes []GeneNode) ([]GeneNode, error) {
+	var out []GeneNode
+	for _, n := range nodes {
+		el, ok := n.(*GeneElement)
+		if ok && el.Tag == "" {
+			// Transparent fragment — inline its children.
+			children, err := flattenTextChildren(el.Children)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, children...)
+			continue
 		}
-		return fmt.Sprintf("%s%s.AppendChild(__gene_elements.NewText(%q))\n", indent, parentVar, text)
-	case *JSXFor:
-		return g.genJSXFor(c, parentVar, indent)
-	default:
-		return ""
+		out = append(out, n)
+	}
+	return out, nil
+}
+
+// constructorFor returns the constructor selector for a tag, using the
+// registry if present, otherwise defaulting to elements.New<Tag>.
+func (g *CodeGen) constructorFor(tag string) *ast.SelectorExpr {
+	if h, ok := g.reg.TagHandlers[tag]; ok {
+		return sel(h.Pkg, h.Func)
+	}
+	return sel("elements", "New"+tag)
+}
+
+// ── go/ast builder helpers ────────────────────────────────────────────────
+//
+// These replace all the fmt.Sprintf("...\n", ...) calls that were in the old
+// codegen. Each one returns a concrete go/ast node.
+
+// sel builds pkg.Name as a *ast.SelectorExpr.
+func sel(pkg, name string) *ast.SelectorExpr {
+	return &ast.SelectorExpr{X: ast.NewIdent(pkg), Sel: ast.NewIdent(name)}
+}
+
+// starExpr builds *T.
+func starExpr(t ast.Expr) *ast.StarExpr {
+	return &ast.StarExpr{X: t}
+}
+
+// call builds fn(args...).
+func call(fn ast.Expr, args ...ast.Expr) *ast.CallExpr {
+	return &ast.CallExpr{Fun: fn, Args: args}
+}
+
+// define builds name := rhs.
+func define(name string, rhs ast.Expr) *ast.AssignStmt {
+	return &ast.AssignStmt{
+		Lhs: []ast.Expr{ast.NewIdent(name)},
+		Tok: token.DEFINE,
+		Rhs: []ast.Expr{rhs},
 	}
 }
 
-func (g *CodeGen) genJSXFor(f *JSXFor, parentVar, indent string) string {
-	var sb strings.Builder
-	inner := indent + "\t"
+// strLit builds a quoted string literal.
+func strLit(s string) *ast.BasicLit {
+	return &ast.BasicLit{Kind: token.STRING, Value: fmt.Sprintf("%q", s)}
+}
 
-	sb.WriteString(fmt.Sprintf("%sfor %s {\n", indent, f.Clause))
-	for _, stmt := range f.Stmts {
-		sb.WriteString(fmt.Sprintf("%s%s\n", inner, stmt))
-	}
-	if f.Return != nil {
-		setup, expr := g.genElementAsExpr(f.Return, inner)
-		if setup != "" {
-			sb.WriteString(setup)
-		}
-		sb.WriteString(fmt.Sprintf("%s%s.AppendChild(%s)\n", inner, parentVar, expr))
-	}
-	sb.WriteString(fmt.Sprintf("%s}\n", indent))
-	return sb.String()
+// appendChildStmt builds parent.AppendChild(child) as an *ast.ExprStmt.
+func appendChildStmt(parent, child ast.Expr) *ast.ExprStmt {
+	return &ast.ExprStmt{X: call(
+		&ast.SelectorExpr{X: parent, Sel: ast.NewIdent("AppendChild")},
+		child,
+	)}
+}
+
+// printNode prints any go/ast node using go/printer.
+func (g *CodeGen) printNode(node ast.Node) string {
+	var buf bytes.Buffer
+	printer.Fprint(&buf, g.fset, node)
+	return buf.String()
 }

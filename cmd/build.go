@@ -2,13 +2,12 @@ package cmd
 
 import (
 	"fmt"
+	"github.com/DipsDev/gene-cli/internal/compiler"
 	"github.com/spf13/cobra"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
-
-	"github.com/DipsDev/gene-cli/internal/compiler"
 )
 
 func init() {
@@ -40,10 +39,12 @@ func build(patterns []string) error {
 		return nil
 	}
 
+	reg := compiler.DefaultRegistry()
+
 	var failed int
 	for _, src := range files {
 		out := strings.TrimSuffix(src, ".gene") + "_generated.go"
-		if err := compileFile(src, out); err != nil {
+		if err := compileFile(src, out, reg); err != nil {
 			fmt.Fprintf(os.Stderr, "✗  %s: %v\n", src, err)
 			failed++
 			continue
@@ -57,26 +58,20 @@ func build(patterns []string) error {
 	return nil
 }
 
-func compileFile(src, out string) error {
+func compileFile(src, out string, reg *compiler.Registry) error {
 	data, err := os.ReadFile(src)
 	if err != nil {
-		return fmt.Errorf("read: %w", err)
+		return err
 	}
-
-	parser := compiler.NewParser(string(data))
-	file, err := parser.ParseFile()
+	file, err := compiler.Parse(string(data))
 	if err != nil {
-		return fmt.Errorf("compile: %w", err)
+		return err
 	}
-
-	gen := compiler.NewCodeGen()
-	output := gen.Generate(file)
-
-	if err := os.WriteFile(out, []byte(output), 0644); err != nil {
-		return fmt.Errorf("write: %w", err)
+	output, err := compiler.NewCodeGen(reg).Generate(file)
+	if err != nil {
+		return err
 	}
-
-	return nil
+	return os.WriteFile(out, []byte(output), 0644)
 }
 
 func findGeneFiles(patterns []string) ([]string, error) {
